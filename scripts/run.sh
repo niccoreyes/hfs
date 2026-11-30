@@ -39,6 +39,7 @@ readonly R4_VERSION="4.0.1"
 readonly EXPECTED_PH_CORE_SD_COUNT=35
 readonly EXPECTED_EXTENSION_SD_COUNT=18
 readonly SNOMED_GPS_VERSION="20260101"
+readonly ICD10_VERSION="2019"
 
 readonly -a EXTENSION_PROFILE_IDS=(
   elementdefinition-bestpractice
@@ -71,17 +72,33 @@ if [[ "$#" -gt 0 ]]; then
   exit 2
 fi
 
-for tool in awk cargo curl env grep jq lsof lockf python3 shasum tar unzip cp ln; do
+BUILD_PROFILE="${HFS_BUILD_PROFILE:-debug}"
+for tool in awk curl env grep jq lsof python3 shasum tar unzip cp ln; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'Required command not found: %s\n' "$tool" >&2
     exit 1
   }
 done
+if [[ "$BUILD_PROFILE" != prebuilt ]]; then
+  command -v cargo >/dev/null 2>&1 || {
+    printf 'Required command not found: cargo (or set HFS_BUILD_PROFILE=prebuilt).\n' >&2
+    exit 1
+  }
+fi
+if command -v lockf >/dev/null 2>&1; then
+  RUNNER_LOCK_BACKEND=lockf
+elif command -v flock >/dev/null 2>&1; then
+  RUNNER_LOCK_BACKEND=flock
+else
+  printf 'Required command not found: lockf or flock.\n' >&2
+  exit 1
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 LOINC_ZIP="${HFS_PH_CORE_LOINC_ZIP:-$REPO_ROOT/Loinc_2.83.zip}"
 SNOMED_GPS_ZIP="${HFS_PH_CORE_SNOMED_GPS_ZIP:-$REPO_ROOT/SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip}"
+ICD10_ZIP="${HFS_PH_CORE_ICD10_ZIP:-$REPO_ROOT/icd102019en.xml.zip}"
 if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
   CACHE_ROOT="$XDG_CACHE_HOME"
 elif [[ "$(uname -s)" == "Darwin" ]]; then
@@ -98,21 +115,36 @@ HTS_DATABASE_URL="${HTS_DATABASE_URL:-./data/hts.db}"
 # lock is released automatically if the runner exits and remains held while it
 # is suspended, so a second launch cannot race the first HTS bootstrap.
 RUNNER_LOCK_FILE="$PH_CORE_CACHE_DIR/run-hfs-with-ph-core.lock"
+run_locked() {
+  local script_path="$1"
+  shift
+  if [[ "$RUNNER_LOCK_BACKEND" == lockf ]]; then
+    lockf -k -t 0 "$RUNNER_LOCK_FILE" env HFS_PH_CORE_RUNNER_LOCKED=1 \
+      "$BASH" "$script_path" "$@"
+  else
+    flock -n -E 75 "$RUNNER_LOCK_FILE" env HFS_PH_CORE_RUNNER_LOCKED=1 \
+      "$BASH" "$script_path" "$@"
+  fi
+}
+
 if [[ "${HFS_PH_CORE_RUNNER_LOCKED:-}" != "1" ]]; then
   mkdir -p "$PH_CORE_CACHE_DIR"
   RUNNER_STATUS=0
   if [[ "$CHECK_ONLY" == true ]]; then
-    lockf -k -t 0 "$RUNNER_LOCK_FILE" env HFS_PH_CORE_RUNNER_LOCKED=1 \
-      "$BASH" "${BASH_SOURCE[0]}" --check-only || RUNNER_STATUS=$?
+    run_locked "${BASH_SOURCE[0]}" --check-only || RUNNER_STATUS=$?
   else
-    lockf -k -t 0 "$RUNNER_LOCK_FILE" env HFS_PH_CORE_RUNNER_LOCKED=1 \
-      "$BASH" "${BASH_SOURCE[0]}" || RUNNER_STATUS=$?
+    run_locked "${BASH_SOURCE[0]}" || RUNNER_STATUS=$?
   fi
   if [[ "$RUNNER_STATUS" -eq 75 ]]; then
-    printf 'Another run-hfs-with-ph-core.sh instance holds the runner lock; refusing to start a duplicate.\n' >&2
+    printf 'Another run.sh instance holds the runner lock; refusing to start a duplicate.\n' >&2
     exit 1
   fi
   exit "$RUNNER_STATUS"
+fi
+
+READY_FILE="${HFS_PH_CORE_READY_FILE:-}"
+if [[ -n "$READY_FILE" ]]; then
+  rm -f "$READY_FILE"
 fi
 
 # Older runner instances predate the runner lock. Also catch a SQLite HTS
@@ -162,7 +194,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$PACKAGE_CACHE_DIR" "$HTS_BOOTSTRAP_DIR"
-for zip_path in "$LOINC_ZIP" "$SNOMED_GPS_ZIP"; do
+for zip_path in "$LOINC_ZIP" "$SNOMED_GPS_ZIP" "$ICD10_ZIP"; do
   [[ -f "$zip_path" ]] || { printf 'Terminology archive not found: %s\n' "$zip_path" >&2; exit 1; }
   unzip -tqq "$zip_path" || { printf 'Invalid ZIP archive: %s\n' "$zip_path" >&2; exit 1; }
 done
@@ -175,6 +207,10 @@ unzip -Z1 "$SNOMED_GPS_ZIP" \
     printf 'SNOMED GPS archive lacks its expected %s TSV.\n' "$SNOMED_GPS_VERSION" >&2
     exit 1
   }
+unzip -Z1 "$ICD10_ZIP" | grep -E '\.xml$' >/dev/null || {
+  printf 'WHO ICD-10 archive lacks a ClaML .xml file: %s\n' "$ICD10_ZIP" >&2
+  exit 1
+}
 
 download_verified() {
   local filename="$1" url="$2" expected_sha256="$3"
@@ -258,10 +294,27 @@ if [[ ! -f "$SNOMED_GPS_PACKAGE" || "$CACHED_GPS_SHA256" != "$SNOMED_GPS_SOURCE_
 fi
 verify_package "$SNOMED_GPS_PACKAGE" snomed.gps.r4 "$SNOMED_GPS_VERSION"
 
+# Build and cache a local NPM CodeSystem package from the WHO ICD-10 ClaML archive.
+ICD10_PACKAGE="$PACKAGE_CACHE_DIR/icd10-who-r4-$ICD10_VERSION.tgz"
+ICD10_MARKER="$PACKAGE_CACHE_DIR/.icd10-who-$ICD10_VERSION.sha256"
+ICD10_SOURCE_SHA256="$(shasum -a 256 "$ICD10_ZIP" | awk '{print $1}')"
+CACHED_ICD10_SHA256=""
+if [[ -f "$ICD10_MARKER" ]]; then
+  IFS= read -r CACHED_ICD10_SHA256 < "$ICD10_MARKER" || true
+fi
+if [[ ! -f "$ICD10_PACKAGE" || "$CACHED_ICD10_SHA256" != "$ICD10_SOURCE_SHA256" ]]; then
+  python3 "$SCRIPT_DIR/icd10-claml-to-hts-package.py" \
+    "$ICD10_ZIP" "$ICD10_PACKAGE" "$ICD10_VERSION"
+  printf '%s\n' "$ICD10_SOURCE_SHA256" > "$ICD10_MARKER.tmp"
+  mv "$ICD10_MARKER.tmp" "$ICD10_MARKER"
+fi
+verify_package "$ICD10_PACKAGE" icd10.who.r4 "$ICD10_VERSION"
+
 # Compose default HTS seeds and the requested terminology files in one stable
 # bootstrap directory. HTS hashes files, skipping unchanged inputs on restart.
 for package in "$CORE_R4_PACKAGE" "$PH_CORE_PACKAGE" "$EXT_R4_53_PACKAGE" \
-  "$THO_R4_74_PACKAGE" "$THO_R4_71_PACKAGE" "$EXT_R4_52_PACKAGE" "$SNOMED_GPS_PACKAGE"; do
+  "$THO_R4_74_PACKAGE" "$THO_R4_71_PACKAGE" "$EXT_R4_52_PACKAGE" \
+  "$SNOMED_GPS_PACKAGE" "$ICD10_PACKAGE"; do
   cp -f "$package" "$HTS_BOOTSTRAP_DIR/$(basename "$package")"
 done
 for seed_file in "$REPO_ROOT"/crates/hts/terminology-data/*; do
@@ -303,7 +356,7 @@ jq --exit-status --arg url "$PH_CORE_SP_URL" --arg expr "$PH_CORE_SP_EXPRESSION"
 jq '.status = "active"' "$PH_CORE_SEARCH_PARAMETER" > "$ACTIVE_SEARCH_PARAMETER"
 
 if [[ "$CHECK_ONLY" == true ]]; then
-  printf 'Checks passed: packages, local LOINC/GPS archives, %s PH Core SDs, %s extension SDs, active-SP source.\n' \
+  printf 'Checks passed: packages, local LOINC/GPS/ICD-10 archives, %s PH Core SDs, %s extension SDs, active-SP source.\n' \
     "$PH_CORE_SD_COUNT" "${#EXTENSION_PROFILE_IDS[@]}"
   printf 'HFS and HTS were not started.\n'
   exit 0
@@ -311,6 +364,8 @@ fi
 
 SERVER_PORT="${HFS_SERVER_PORT:-8080}"
 HTS_PORT="${HTS_SERVER_PORT:-8090}"
+HFS_HOST="${HFS_SERVER_HOST:-127.0.0.1}"
+HTS_HOST="${HTS_SERVER_HOST:-127.0.0.1}"
 BOOTSTRAP_URL="${HFS_BOOTSTRAP_URL:-http://127.0.0.1:${SERVER_PORT}}"
 HTS_URL="http://127.0.0.1:${HTS_PORT}"
 for port in "$SERVER_PORT" "$HTS_PORT"; do
@@ -318,11 +373,11 @@ for port in "$SERVER_PORT" "$HTS_PORT"; do
   [[ -z "$LISTENER_PIDS" ]] || { printf 'Port %s already has a listener.\n' "$port" >&2; exit 1; }
 done
 
-export HTS_SERVER_HOST=127.0.0.1
+export HTS_SERVER_HOST="$HTS_HOST"
 export HTS_SERVER_PORT="$HTS_PORT"
 export HTS_BOOTSTRAP_DIR="$HTS_BOOTSTRAP_DIR"
 export HTS_DATABASE_URL
-export HFS_SERVER_HOST=127.0.0.1
+export HFS_SERVER_HOST="$HFS_HOST"
 export HFS_SERVER_PORT="$SERVER_PORT"
 export HFS_BASE_URL="${HFS_BASE_URL:-http://127.0.0.1:${SERVER_PORT}}"
 export HFS_TERMINOLOGY_SERVER="$HTS_URL"
@@ -335,7 +390,6 @@ export HFS_VALIDATION_TERMINOLOGY=remote
 export HFS_VALIDATION_TERMINOLOGY_FAIL=closed
 
 cd "$REPO_ROOT"
-BUILD_PROFILE="${HFS_BUILD_PROFILE:-debug}"
 case "$BUILD_PROFILE" in
   debug)
     printf 'Building HFS and HTS (debug)...\n'
@@ -347,10 +401,19 @@ case "$BUILD_PROFILE" in
     cargo build --release -p helios-hfs --bin hfs -p helios-hts --bin hts
     BIN_DIR="$REPO_ROOT/target/release"
     ;;
-  *) printf 'HFS_BUILD_PROFILE must be debug or release.\n' >&2; exit 2 ;;
+  prebuilt)
+    BIN_DIR="${HFS_BIN_DIR:-/usr/local/bin}"
+    for binary in hfs hts; do
+      [[ -x "$BIN_DIR/$binary" ]] || {
+        printf 'Prebuilt binary not found or not executable: %s/%s\n' "$BIN_DIR" "$binary" >&2
+        exit 1
+      }
+    done
+    ;;
+  *) printf 'HFS_BUILD_PROFILE must be debug, release, or prebuilt.\n' >&2; exit 2 ;;
 esac
 
-printf 'Starting HTS on 127.0.0.1:%s; first bootstrap can take several minutes.\n' "$HTS_PORT"
+printf 'Starting HTS on %s:%s; first bootstrap can take several minutes.\n' "$HTS_HOST" "$HTS_PORT"
 "$BIN_DIR/hts" &
 HTS_PID=$!
 HTS_READY=false
@@ -364,7 +427,7 @@ for _ in $(seq 1 "$HTS_READY_TIMEOUT_SECS"); do
 done
 [[ "$HTS_READY" == true ]] || { printf 'HTS did not become healthy within %ss.\n' "$HTS_READY_TIMEOUT_SECS" >&2; exit 1; }
 
-printf 'Starting HFS on 127.0.0.1:%s...\n' "$SERVER_PORT"
+printf 'Starting HFS on %s:%s...\n' "$HFS_HOST" "$SERVER_PORT"
 "$BIN_DIR/hfs" &
 HFS_PID=$!
 HFS_READY=false
@@ -415,8 +478,12 @@ if ! curl --fail --silent --show-error "$BOOTSTRAP_URL/metadata" \
   exit 1
 fi
 
+if [[ -n "$READY_FILE" ]]; then
+  : > "$READY_FILE"
+fi
+
 printf 'Loaded %s PH Core/support profiles; activated the Practitioner.identifier override.\n' "$IMPORTED_COUNT"
-printf 'HTS contains LOINC 2.83 and the flat SNOMED GPS set. GPS supports membership/display, not hierarchy.\n'
+printf 'HTS contains LOINC 2.83, WHO ICD-10 %s, and the flat SNOMED GPS set (GPS supports membership/display, not hierarchy).\n' "$ICD10_VERSION"
 printf 'HFS: %s/ui | HTS: %s/ui/hts\n' "$BOOTSTRAP_URL" "$HTS_URL"
 printf 'Press Ctrl-C to stop both servers.\n'
 wait "$HFS_PID"

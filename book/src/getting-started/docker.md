@@ -41,6 +41,45 @@ docker run -p 8080:8080 ghcr.io/heliossoftware/sof-server:latest
 docker run -p 8090:8090 -v hts-data:/data ghcr.io/heliossoftware/hts:latest
 ```
 
+## Local PH Core Stack
+
+The repository-root Compose file builds HFS and HTS from this checkout and
+runs the same local PH Core startup flow as `scripts/run.sh`.
+It exposes HFS at `http://localhost:8080` and HTS at `http://localhost:8090`.
+
+Before the first run, place these locally obtained terminology archives at the
+repository root with their expected names:
+
+- `Loinc_2.83.zip`
+- `SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip`
+- `icd102019en.xml.zip`
+
+Compose mounts all three files read-only. They are excluded from the image and
+repository history; obtain and retain them according to their source terms.
+
+From the repository root, run:
+
+```bash
+docker compose up
+```
+
+The first run builds both server binaries, prepares HTS terminology data,
+loads the PH Core and extension profiles into HFS, then activates the PH Core
+Practitioner identifier SearchParameter. The first HTS startup also builds its
+SQLite FTS index and can take several minutes. Wait for the `ph-core` service
+to report `healthy`; that health check waits for both servers and profile
+loading to finish. Follow startup with `docker compose logs -f ph-core`. Stop
+any host-run HFS/HTS processes first because both startup methods use these
+same host ports. The local SNOMED GPS set is flat and supports membership and
+display; it does not supply hierarchy.
+
+The named `hfs-ph-core-data` volume stores both SQLite databases, and
+`hfs-ph-core-cache` keeps verified packages and generated terminology inputs.
+`docker compose down` stops the stack and preserves these volumes. Use
+`docker compose down -v` only when you intend to remove the stored FHIR and
+terminology data too. To rebuild after changing source code, run
+`docker compose up --build`.
+
 ## Building Custom Images
 
 The root Dockerfile serves every server binary via the `BINARY_NAME` build

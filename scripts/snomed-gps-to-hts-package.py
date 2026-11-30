@@ -2,7 +2,7 @@
 """Package the SNOMED International GPS TSV as a local flat FHIR CodeSystem.
 
 The generated NPM package is stored in the user's cache and imported by the
-loopback-only HTS instance started by run-hfs-with-ph-core.sh. GPS has no
+loopback-only HTS instance started by run.sh. GPS has no
 hierarchy or relationship data, so the CodeSystem is a fragment.
 """
 

@@ -1,0 +1,68 @@
+# Local PH Core development stack. Run `docker compose up` from the repo root.
+# The source LOINC and SNOMED ZIPs are host-mounted read-only and stay out of
+# the image and repository history.
+services:
+  ph-core:
+    image: hfs-ph-core:local
+    build:
+      context: .
+      dockerfile: docker/ph-core/Dockerfile
+    init: true
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8090:8090"
+    environment:
+      HFS_BUILD_PROFILE: prebuilt
+      HFS_BIN_DIR: /usr/local/bin
+      HFS_SERVER_HOST: 0.0.0.0
+      HFS_SERVER_PORT: "8080"
+      HFS_BASE_URL: http://localhost:8080
+      HFS_STORAGE_BACKEND: sqlite
+      HFS_DATABASE_URL: /data/fhir.db
+      HFS_DATA_DIR: /app/data
+      HTS_SERVER_HOST: 0.0.0.0
+      HTS_SERVER_PORT: "8090"
+      HTS_DATABASE_URL: /data/hts.db
+      HFS_PH_CORE_CACHE_DIR: /var/cache/hfs-ph-core
+      HFS_PH_CORE_LOINC_ZIP: /inputs/Loinc_2.83.zip
+      HFS_PH_CORE_SNOMED_GPS_ZIP: /inputs/SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip
+      HFS_PH_CORE_ICD10_ZIP: /inputs/icd102019en.xml.zip
+      HFS_PH_CORE_READY_FILE: /data/ph-core-ready
+      HFS_PH_CORE_HTS_READY_TIMEOUT_SECS: "900"
+    volumes:
+      - hfs-ph-core-data:/data
+      - hfs-ph-core-cache:/var/cache/hfs-ph-core
+      - type: bind
+        source: ./Loinc_2.83.zip
+        target: /inputs/Loinc_2.83.zip
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip
+        target: /inputs/SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./icd102019en.xml.zip
+        target: /inputs/icd102019en.xml.zip
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test -f /data/ph-core-ready &&
+          curl --fail --silent http://127.0.0.1:8080/health >/dev/null &&
+          curl --fail --silent http://127.0.0.1:8090/health >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20m
+    stop_grace_period: 30s
+
+volumes:
+  hfs-ph-core-data:
+  hfs-ph-core-cache:
