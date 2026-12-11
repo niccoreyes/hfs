@@ -389,16 +389,54 @@ export HFS_VALIDATION_UNKNOWN_PROFILE=error
 export HFS_VALIDATION_TERMINOLOGY=remote
 export HFS_VALIDATION_TERMINOLOGY_FAIL=closed
 
+# Never keep old build files. Cargo leaves every superseded artifact in
+# target/<profile> (one hashed copy per past dependency/feature/code state),
+# which grew target/ to 66 GB in two weeks. So: build without incremental
+# caches, record every unit the current build uses, then delete every hashed
+# deps/build/.fingerprint/examples entry that is not part of this build.
+# Anything wrongly removed is simply rebuilt by the next cargo run.
+build_and_prune() {
+  local profile="$1"; shift
+  local profile_dir="$REPO_ROOT/target/$profile"
+  local manifest="$WORK_DIR/cargo-build.json" keep="$WORK_DIR/cargo-keep-hashes"
+  CARGO_INCREMENTAL=0 cargo build --message-format=json-render-diagnostics "$@" >"$manifest"
+  {
+    grep -oE -- '-[0-9a-f]{16}' "$manifest" || true
+    # Binaries are reported only by their unhashed copy (target/<profile>/hfs);
+    # keep the newest hashed original in deps/ that cargo copied it from.
+    local exe newest
+    for exe in $(sed -nE 's#.*"executable":"[^"]*/([^"/]+)".*#\1#p' "$manifest" | sort -u); do
+      newest="$(ls -t "$profile_dir/deps/$exe"-???????????????? 2>/dev/null | head -1 || true)"
+      if [[ -n "$newest" ]]; then printf '%s\n' "${newest##*/$exe}"; fi
+    done
+  } | cut -c2- | sort -u >"$keep"
+  [[ -s "$keep" ]] || { printf 'Build manifest listed no artifacts; skipping prune.\n' >&2; return 0; }
+  rm -rf "$profile_dir/incremental"
+  local sub dirs=()
+  for sub in deps build .fingerprint examples; do
+    [[ -d "$profile_dir/$sub" ]] && dirs+=("$profile_dir/$sub")
+  done
+  (( ${#dirs[@]} )) || return 0
+  local before after
+  before="$(du -sk "$profile_dir" | cut -f1)"
+  find "${dirs[@]}" -mindepth 1 -maxdepth 1 \
+    | sed -nE 's#^(.*/[^/]*-([0-9a-f]{16})([.][^/]*)?)$#\2 \1#p' \
+    | awk 'NR == FNR { keep[$1]; next } !($1 in keep) { sub(/^[^ ]+ /, ""); print }' "$keep" - \
+    | tr '\n' '\0' | xargs -0 rm -rf
+  after="$(du -sk "$profile_dir" | cut -f1)"
+  printf 'Pruned stale build files: target/%s %s MB -> %s MB.\n' "$profile" "$((before / 1024))" "$((after / 1024))"
+}
+
 cd "$REPO_ROOT"
 case "$BUILD_PROFILE" in
   debug)
     printf 'Building HFS and HTS (debug)...\n'
-    cargo build -p helios-hfs --bin hfs -p helios-hts --bin hts
+    build_and_prune debug -p helios-hfs --bin hfs -p helios-hts --bin hts
     BIN_DIR="$REPO_ROOT/target/debug"
     ;;
   release)
     printf 'Building HFS and HTS (release)...\n'
-    cargo build --release -p helios-hfs --bin hfs -p helios-hts --bin hts
+    build_and_prune release --release -p helios-hfs --bin hfs -p helios-hts --bin hts
     BIN_DIR="$REPO_ROOT/target/release"
     ;;
   prebuilt)
