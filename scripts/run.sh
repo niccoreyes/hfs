@@ -2,13 +2,19 @@
 set -euo pipefail
 
 # Run HFS + HTS with PH Core 0.2.1 R4, its pinned NPM dependency closure,
-# local LOINC, and the local SNOMED GPS release. HFS loads PH Core profiles and
+# local LOINC (native ZIP import plus a supplement package for answer lists,
+# parts and groups), and the local SNOMED GPS release. HFS loads PH Core profiles and
 # referenced extension definitions, and activates the PH Core Practitioner
 # identifier override. The GPS CodeSystem is flat: membership/display only.
 #
 # Profile registries are process-local, so this runner loads definitions into
 # this HFS process before reporting ready. Default databases: ./fhir.db and
 # ./data/hts.db. Local terminology ZIPs are not copied into the repository.
+#
+# Standalone servers also start by default. Set HFS_RUN_SOF_SERVER=false or
+# HFS_RUN_FHIRPATH_SERVER=false to skip one. SOF_SERVER_HOST/SOF_SERVER_PORT
+# default to 127.0.0.1:8081, and FHIRPATH_SERVER_HOST/FHIRPATH_SERVER_PORT
+# default to 127.0.0.1:3000. Both use the local HTS for terminology.
 
 readonly PH_CORE_VERSION="0.2.1"
 readonly PH_CORE_NAME="fhir.ph.core.r4"
@@ -40,6 +46,7 @@ readonly EXPECTED_PH_CORE_SD_COUNT=35
 readonly EXPECTED_EXTENSION_SD_COUNT=18
 readonly SNOMED_GPS_VERSION="20260101"
 readonly ICD10_VERSION="2019"
+readonly LOINC_VERSION="2.83"
 
 readonly -a EXTENSION_PROFILE_IDS=(
   elementdefinition-bestpractice
@@ -99,6 +106,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 LOINC_ZIP="${HFS_PH_CORE_LOINC_ZIP:-$REPO_ROOT/Loinc_2.83.zip}"
 SNOMED_GPS_ZIP="${HFS_PH_CORE_SNOMED_GPS_ZIP:-$REPO_ROOT/SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip}"
 ICD10_ZIP="${HFS_PH_CORE_ICD10_ZIP:-$REPO_ROOT/icd102019en.xml.zip}"
+ICD11_CACHE_DIR="${HFS_ICD11_CACHE_DIR:-${HOME:?HOME is not set}/.cache/hfs/icd11/2026-01_en}"
 if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
   CACHE_ROOT="$XDG_CACHE_HOME"
 elif [[ "$(uname -s)" == "Darwin" ]]; then
@@ -112,35 +120,21 @@ HTS_BOOTSTRAP_DIR="${HFS_PH_CORE_HTS_BOOTSTRAP_DIR:-$PH_CORE_CACHE_DIR/hts-boots
 HTS_DATABASE_URL="${HTS_DATABASE_URL:-./data/hts.db}"
 
 # Hold a native OS lock for the whole runner lifetime. Unlike a PID file, the
-# lock is released automatically if the runner exits and remains held while it
-# is suspended, so a second launch cannot race the first HTS bootstrap.
-RUNNER_LOCK_FILE="$PH_CORE_CACHE_DIR/run-hfs-with-ph-core.lock"
-run_locked() {
-  local script_path="$1"
-  shift
-  if [[ "$RUNNER_LOCK_BACKEND" == lockf ]]; then
-    lockf -k -t 0 "$RUNNER_LOCK_FILE" env HFS_PH_CORE_RUNNER_LOCKED=1 \
-      "$BASH" "$script_path" "$@"
-  else
-    flock -n -E 75 "$RUNNER_LOCK_FILE" env HFS_PH_CORE_RUNNER_LOCKED=1 \
-      "$BASH" "$script_path" "$@"
-  fi
-}
-
-if [[ "${HFS_PH_CORE_RUNNER_LOCKED:-}" != "1" ]]; then
-  mkdir -p "$PH_CORE_CACHE_DIR"
-  RUNNER_STATUS=0
-  if [[ "$CHECK_ONLY" == true ]]; then
-    run_locked "${BASH_SOURCE[0]}" --check-only || RUNNER_STATUS=$?
-  else
-    run_locked "${BASH_SOURCE[0]}" || RUNNER_STATUS=$?
-  fi
-  if [[ "$RUNNER_STATUS" -eq 75 ]]; then
-    printf 'Another run.sh instance holds the runner lock; refusing to start a duplicate.\n' >&2
-    exit 1
-  fi
-  exit "$RUNNER_STATUS"
+# lock is released automatically on exit. Keep it in this process so signals
+# sent to the runner PID reach the shell that owns the server children.
+mkdir -p "$PH_CORE_CACHE_DIR"
+exec 9>>"$PH_CORE_CACHE_DIR/run-hfs-with-ph-core.lock"
+LOCK_STATUS=0
+if [[ "$RUNNER_LOCK_BACKEND" == lockf ]]; then
+  lockf -t 0 9 || LOCK_STATUS=$?
+else
+  flock -n -E 75 9 || LOCK_STATUS=$?
 fi
+if [[ "$LOCK_STATUS" -eq 75 ]]; then
+  printf 'Another run.sh instance holds the runner lock; refusing to start a duplicate.\n' >&2
+  exit 1
+fi
+[[ "$LOCK_STATUS" -eq 0 ]] || exit "$LOCK_STATUS"
 
 READY_FILE="${HFS_PH_CORE_READY_FILE:-}"
 if [[ -n "$READY_FILE" ]]; then
@@ -170,6 +164,9 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hfs-ph-core.XXXXXX")"
 HFS_PID=""
 HTS_PID=""
+SOF_PID=""
+FHIRPATH_PID=""
+WAIT_PID=""
 HTS_READY_TIMEOUT_SECS="${HFS_PH_CORE_HTS_READY_TIMEOUT_SECS:-900}"
 
 stop_child() {
@@ -184,7 +181,14 @@ stop_child() {
 }
 
 cleanup() {
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM TSTP
+  if [[ -n "$WAIT_PID" ]]; then
+    kill -TERM -- "-$WAIT_PID" 2>/dev/null || true
+    wait "$WAIT_PID" 2>/dev/null || true
+  fi
+  stop_child "$FHIRPATH_PID"
+  stop_child "$SOF_PID"
   stop_child "$HFS_PID"
   stop_child "$HTS_PID"
   rm -rf "$WORK_DIR"
@@ -192,16 +196,37 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 148' TSTP
+
+run_interruptibly() {
+  local status=0
+  # Keep blocking commands out of the terminal's foreground process group.
+  # A trapped signal can interrupt Bash's wait even when the command is busy.
+  set -m
+  "$@" 9>&- &
+  WAIT_PID=$!
+  set +m
+  wait "$WAIT_PID" || status=$?
+  WAIT_PID=""
+  return "$status"
+}
 
 mkdir -p "$PACKAGE_CACHE_DIR" "$HTS_BOOTSTRAP_DIR"
 for zip_path in "$LOINC_ZIP" "$SNOMED_GPS_ZIP" "$ICD10_ZIP"; do
   [[ -f "$zip_path" ]] || { printf 'Terminology archive not found: %s\n' "$zip_path" >&2; exit 1; }
   unzip -tqq "$zip_path" || { printf 'Invalid ZIP archive: %s\n' "$zip_path" >&2; exit 1; }
 done
-unzip -Z1 "$LOINC_ZIP" | grep -Fx 'LoincTable/Loinc.csv' >/dev/null || {
-  printf 'LOINC archive lacks LoincTable/Loinc.csv: %s\n' "$LOINC_ZIP" >&2
-  exit 1
-}
+loinc_entries="$(unzip -Z1 "$LOINC_ZIP")"
+for loinc_entry in \
+  LoincTable/Loinc.csv \
+  AccessoryFiles/ComponentHierarchyBySystem/ComponentHierarchyBySystem.csv \
+  AccessoryFiles/AnswerFile/AnswerList.csv AccessoryFiles/PartFile/Part.csv \
+  AccessoryFiles/GroupFile/{Group,ParentGroup}.csv; do
+  grep -Fx "$loinc_entry" <<<"$loinc_entries" >/dev/null || {
+    printf 'LOINC archive lacks %s in %s\n' "$loinc_entry" "$LOINC_ZIP" >&2
+    exit 1
+  }
+done
 unzip -Z1 "$SNOMED_GPS_ZIP" \
   | grep -Fx "SnomedINTL_GPSRelease_PRODUCTION_${SNOMED_GPS_VERSION}T120000Z.txt" >/dev/null || {
     printf 'SNOMED GPS archive lacks its expected %s TSV.\n' "$SNOMED_GPS_VERSION" >&2
@@ -310,11 +335,59 @@ if [[ ! -f "$ICD10_PACKAGE" || "$CACHED_ICD10_SHA256" != "$ICD10_SOURCE_SHA256" 
 fi
 verify_package "$ICD10_PACKAGE" icd10.who.r4 "$ICD10_VERSION"
 
+# HTS's native LOINC ZIP import reads only Loinc.csv, the component hierarchy
+# and the linguistic variants. Package everything else it leaves out (LA
+# answers, LL answer lists, remaining LP parts, LG groups) plus one ValueSet per
+# answer list. The package adds codes to the same http://loinc.org CodeSystem.
+# The cache key covers both the ZIP and the converter, so editing the script
+# rebuilds the package and HTS re-imports it.
+LOINC_SUPPLEMENT_PACKAGE="$PACKAGE_CACHE_DIR/loinc-supplement-r4-$LOINC_VERSION.tgz"
+LOINC_SUPPLEMENT_MARKER="$PACKAGE_CACHE_DIR/.loinc-supplement-$LOINC_VERSION.sha256"
+LOINC_SUPPLEMENT_SOURCE_SHA256="$(cat "$LOINC_ZIP" "$SCRIPT_DIR/loinc-to-hts-package.py" | shasum -a 256 | awk '{print $1}')"
+CACHED_LOINC_SUPPLEMENT_SHA256=""
+if [[ -f "$LOINC_SUPPLEMENT_MARKER" ]]; then
+  IFS= read -r CACHED_LOINC_SUPPLEMENT_SHA256 < "$LOINC_SUPPLEMENT_MARKER" || true
+fi
+if [[ ! -f "$LOINC_SUPPLEMENT_PACKAGE" || "$CACHED_LOINC_SUPPLEMENT_SHA256" != "$LOINC_SUPPLEMENT_SOURCE_SHA256" ]]; then
+  python3 "$SCRIPT_DIR/loinc-to-hts-package.py" \
+    "$LOINC_ZIP" "$LOINC_SUPPLEMENT_PACKAGE" "$LOINC_VERSION"
+  printf '%s\n' "$LOINC_SUPPLEMENT_SOURCE_SHA256" > "$LOINC_SUPPLEMENT_MARKER.tmp"
+  mv "$LOINC_SUPPLEMENT_MARKER.tmp" "$LOINC_SUPPLEMENT_MARKER"
+fi
+verify_package "$LOINC_SUPPLEMENT_PACKAGE" loinc.supplement.local "$LOINC_VERSION"
+
+# ICD-11 is locally extracted from the licensed WHO container, never downloaded
+# by this runner. Keep a source hash marker and copy only when it changes.
+for spec in 'icd11-mms-local.tgz:icd11.who.mms.local' \
+            'icd11-mms-local-adapted-valuesets.tgz:icd11.who.mms.local.adapted'; do
+  source_name="${spec%%:*}"
+  package_name="${spec#*:}"
+  source_path="$ICD11_CACHE_DIR/$source_name"
+  if [[ ! -f "$source_path" ]]; then
+    printf 'Optional local ICD-11 package not found, skipping: %s\n' "$source_path"
+    continue
+  fi
+  verify_package "$source_path" "$package_name" 2026-01
+  source_hash="$(shasum -a 256 "$source_path" | awk '{print $1}')"
+  cached_path="$PACKAGE_CACHE_DIR/$source_name"
+  marker="$PACKAGE_CACHE_DIR/.$source_name.sha256"
+  cached_hash=""
+  [[ ! -f "$marker" ]] || IFS= read -r cached_hash < "$marker" || true
+  if [[ ! -f "$cached_path" || "$cached_hash" != "$source_hash" ]] || \
+     [[ "$(shasum -a 256 "$cached_path" | awk '{print $1}')" != "$source_hash" ]]; then
+    cp -f "$source_path" "$cached_path.tmp"
+    mv "$cached_path.tmp" "$cached_path"
+    printf '%s\n' "$source_hash" > "$marker.tmp"
+    mv "$marker.tmp" "$marker"
+  fi
+  cp -f "$cached_path" "$HTS_BOOTSTRAP_DIR/$source_name"
+done
+
 # Compose default HTS seeds and the requested terminology files in one stable
 # bootstrap directory. HTS hashes files, skipping unchanged inputs on restart.
 for package in "$CORE_R4_PACKAGE" "$PH_CORE_PACKAGE" "$EXT_R4_53_PACKAGE" \
   "$THO_R4_74_PACKAGE" "$THO_R4_71_PACKAGE" "$EXT_R4_52_PACKAGE" \
-  "$SNOMED_GPS_PACKAGE" "$ICD10_PACKAGE"; do
+  "$SNOMED_GPS_PACKAGE" "$ICD10_PACKAGE" "$LOINC_SUPPLEMENT_PACKAGE"; do
   cp -f "$package" "$HTS_BOOTSTRAP_DIR/$(basename "$package")"
 done
 for seed_file in "$REPO_ROOT"/crates/hts/terminology-data/*; do
@@ -358,7 +431,7 @@ jq '.status = "active"' "$PH_CORE_SEARCH_PARAMETER" > "$ACTIVE_SEARCH_PARAMETER"
 if [[ "$CHECK_ONLY" == true ]]; then
   printf 'Checks passed: packages, local LOINC/GPS/ICD-10 archives, %s PH Core SDs, %s extension SDs, active-SP source.\n' \
     "$PH_CORE_SD_COUNT" "${#EXTENSION_PROFILE_IDS[@]}"
-  printf 'HFS and HTS were not started.\n'
+  printf 'No servers were started.\n'
   exit 0
 fi
 
@@ -368,7 +441,39 @@ HFS_HOST="${HFS_SERVER_HOST:-127.0.0.1}"
 HTS_HOST="${HTS_SERVER_HOST:-127.0.0.1}"
 BOOTSTRAP_URL="${HFS_BOOTSTRAP_URL:-http://127.0.0.1:${SERVER_PORT}}"
 HTS_URL="http://127.0.0.1:${HTS_PORT}"
-for port in "$SERVER_PORT" "$HTS_PORT"; do
+RUN_SOF_SERVER="${HFS_RUN_SOF_SERVER:-true}"
+RUN_FHIRPATH_SERVER="${HFS_RUN_FHIRPATH_SERVER:-true}"
+export SOF_SERVER_HOST="${SOF_SERVER_HOST:-127.0.0.1}"
+export SOF_SERVER_PORT="${SOF_SERVER_PORT:-8081}"
+export FHIRPATH_SERVER_HOST="${FHIRPATH_SERVER_HOST:-127.0.0.1}"
+export FHIRPATH_SERVER_PORT="${FHIRPATH_SERVER_PORT:-3000}"
+
+server_url() {
+  local host="$1" port="$2"
+  case "$host" in
+    0.0.0.0) host=127.0.0.1 ;;
+    ::) host='[::1]' ;;
+    *:*) host="[$host]" ;;
+  esac
+  printf 'http://%s:%s' "$host" "$port"
+}
+
+SERVER_PORTS=("$SERVER_PORT" "$HTS_PORT")
+SERVER_BINS=(hfs hts)
+CARGO_BUILD_ARGS=(-p helios-hfs --bin hfs -p helios-hts --bin hts)
+if [[ "$RUN_SOF_SERVER" == true ]]; then
+  SERVER_PORTS+=("$SOF_SERVER_PORT")
+  SERVER_BINS+=(sof-server)
+  CARGO_BUILD_ARGS+=(-p helios-sof --bin sof-server)
+  SOF_URL="$(server_url "$SOF_SERVER_HOST" "$SOF_SERVER_PORT")"
+fi
+if [[ "$RUN_FHIRPATH_SERVER" == true ]]; then
+  SERVER_PORTS+=("$FHIRPATH_SERVER_PORT")
+  SERVER_BINS+=(fhirpath-server)
+  CARGO_BUILD_ARGS+=(-p helios-fhirpath --bin fhirpath-server)
+  FHIRPATH_URL="$(server_url "$FHIRPATH_SERVER_HOST" "$FHIRPATH_SERVER_PORT")"
+fi
+for port in "${SERVER_PORTS[@]}"; do
   LISTENER_PIDS="$(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
   [[ -z "$LISTENER_PIDS" ]] || { printf 'Port %s already has a listener.\n' "$port" >&2; exit 1; }
 done
@@ -430,18 +535,18 @@ build_and_prune() {
 cd "$REPO_ROOT"
 case "$BUILD_PROFILE" in
   debug)
-    printf 'Building HFS and HTS (debug)...\n'
-    build_and_prune debug -p helios-hfs --bin hfs -p helios-hts --bin hts
+    printf 'Building %s (debug)...\n' "${SERVER_BINS[*]}"
+    build_and_prune debug "${CARGO_BUILD_ARGS[@]}"
     BIN_DIR="$REPO_ROOT/target/debug"
     ;;
   release)
-    printf 'Building HFS and HTS (release)...\n'
-    build_and_prune release --release -p helios-hfs --bin hfs -p helios-hts --bin hts
+    printf 'Building %s (release)...\n' "${SERVER_BINS[*]}"
+    build_and_prune release --release "${CARGO_BUILD_ARGS[@]}"
     BIN_DIR="$REPO_ROOT/target/release"
     ;;
   prebuilt)
     BIN_DIR="${HFS_BIN_DIR:-/usr/local/bin}"
-    for binary in hfs hts; do
+    for binary in "${SERVER_BINS[@]}"; do
       [[ -x "$BIN_DIR/$binary" ]] || {
         printf 'Prebuilt binary not found or not executable: %s/%s\n' "$BIN_DIR" "$binary" >&2
         exit 1
@@ -451,33 +556,74 @@ case "$BUILD_PROFILE" in
   *) printf 'HFS_BUILD_PROFILE must be debug, release, or prebuilt.\n' >&2; exit 2 ;;
 esac
 
+wait_until_ready() {
+  local name="$1" pid="$2" health_url="$3" timeout="$4"
+  local deadline remaining
+  [[ "$timeout" =~ ^[0-9]+$ ]] || { printf '%s readiness timeout must be a nonnegative integer.\n' "$name" >&2; exit 1; }
+  deadline=$((SECONDS + 10#$timeout))
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    kill -0 "$pid" 2>/dev/null || { printf '%s exited before ready.\n' "$name" >&2; exit 1; }
+    if run_interruptibly curl --fail --silent --show-error --max-time "$((remaining < 2 ? remaining : 2))" \
+      "$health_url" >/dev/null 2>&1; then
+      return 0
+    fi
+    (( SECONDS < deadline )) || break
+    run_interruptibly sleep 1
+  done
+  printf '%s did not become healthy within %ss.\n' "$name" "$timeout" >&2
+  exit 1
+}
+
 printf 'Starting HTS on %s:%s; first bootstrap can take several minutes.\n' "$HTS_HOST" "$HTS_PORT"
-"$BIN_DIR/hts" &
+"$BIN_DIR/hts" 9>&- &
 HTS_PID=$!
-HTS_READY=false
-for _ in $(seq 1 "$HTS_READY_TIMEOUT_SECS"); do
-  kill -0 "$HTS_PID" 2>/dev/null || { wait "$HTS_PID" || true; printf 'HTS exited before ready.\n' >&2; exit 1; }
-  if curl --fail --silent --show-error --max-time 2 "$HTS_URL/health" >/dev/null 2>&1; then
-    HTS_READY=true
-    break
-  fi
-  sleep 1
-done
-[[ "$HTS_READY" == true ]] || { printf 'HTS did not become healthy within %ss.\n' "$HTS_READY_TIMEOUT_SECS" >&2; exit 1; }
+wait_until_ready HTS "$HTS_PID" "$HTS_URL/health" "$HTS_READY_TIMEOUT_SECS"
+
+verify_loinc() {
+  local code
+  for code in 8867-4 LA6576-8 LA34079-6 LL1000-0 LP101394-7 LG8749-6; do
+    run_interruptibly curl --fail --silent --show-error --max-time 30 --get \
+      --data-urlencode 'url=http://loinc.org' --data-urlencode "code=$code" \
+      "$HTS_URL/CodeSystem/\$validate-code" \
+      | jq --exit-status 'any(.parameter[]?; .name == "result" and .valueBoolean == true)' >/dev/null || {
+        printf 'HTS LOINC validation failed for %s.\n' "$code" >&2
+        return 1
+      }
+  done
+  run_interruptibly curl --fail --silent --show-error --max-time 30 --get \
+    --data-urlencode 'system=http://loinc.org' --data-urlencode 'code=LA6576-8' \
+    "$HTS_URL/CodeSystem/\$lookup" \
+    | jq --exit-status 'any(.parameter[]?; .name == "display" and .valueString == "Positive")' >/dev/null || {
+      printf 'HTS LOINC lookup failed for LA6576-8.\n' >&2
+      return 1
+    }
+  run_interruptibly curl --fail --silent --show-error --max-time 30 --get \
+    --data-urlencode 'url=http://loinc.org/vs/LL1000-0' "$HTS_URL/ValueSet/\$expand" \
+    | jq --exit-status '[.expansion.contains[]? | select(.system == "http://loinc.org") | .code] == ["LA13825-7", "LA13838-0", "LA13892-7"]' >/dev/null || {
+      printf 'HTS LOINC expansion failed for LL1000-0.\n' >&2
+      return 1
+    }
+  printf 'HTS LOINC validation, lookup, and answer-list expansion passed.\n'
+}
+verify_loinc
 
 printf 'Starting HFS on %s:%s...\n' "$HFS_HOST" "$SERVER_PORT"
-"$BIN_DIR/hfs" &
+"$BIN_DIR/hfs" 9>&- &
 HFS_PID=$!
-HFS_READY=false
-for _ in $(seq 1 60); do
-  kill -0 "$HFS_PID" 2>/dev/null || { wait "$HFS_PID" || true; printf 'HFS exited before ready.\n' >&2; exit 1; }
-  if curl --fail --silent --show-error --max-time 2 "$BOOTSTRAP_URL/metadata" >/dev/null 2>&1; then
-    HFS_READY=true
-    break
-  fi
-  sleep 1
-done
-[[ "$HFS_READY" == true ]] || { printf 'HFS did not become healthy within 60s.\n' >&2; exit 1; }
+wait_until_ready HFS "$HFS_PID" "$BOOTSTRAP_URL/metadata" 60
+
+if [[ "$RUN_SOF_SERVER" == true ]]; then
+  printf 'Starting sof-server on %s:%s...\n' "$SOF_SERVER_HOST" "$SOF_SERVER_PORT"
+  "$BIN_DIR/sof-server" 9>&- &
+  SOF_PID=$!
+  wait_until_ready sof-server "$SOF_PID" "$SOF_URL/health" 60
+fi
+if [[ "$RUN_FHIRPATH_SERVER" == true ]]; then
+  printf 'Starting fhirpath-server on %s:%s...\n' "$FHIRPATH_SERVER_HOST" "$FHIRPATH_SERVER_PORT"
+  "$BIN_DIR/fhirpath-server" 9>&- &
+  FHIRPATH_PID=$!
+  wait_until_ready fhirpath-server "$FHIRPATH_PID" "$FHIRPATH_URL/health" 60
+fi
 
 put_resource() {
   local type="$1" id="$2" file="$3" resp="$WORK_DIR/response.json" status
@@ -492,36 +638,61 @@ put_resource() {
     | jq --exit-status --arg id "$id" '.id == $id' >/dev/null
 }
 
-printf 'Registering PH Core and referenced extension profiles...\n'
-IMPORTED_COUNT=0
-for profile_id in "${EXTENSION_PROFILE_IDS[@]}"; do
-  put_resource StructureDefinition "$profile_id" "$EXT_R4_DIR/package/StructureDefinition-$profile_id.json"
-  IMPORTED_COUNT=$((IMPORTED_COUNT + 1))
-done
-for sd in "$PH_CORE_DIR"/package/StructureDefinition-*.json; do
-  [[ -f "$sd" ]] || continue
-  profile_id="$(jq --exit-status --raw-output '.id | strings' "$sd")"
-  put_resource StructureDefinition "$profile_id" "$sd"
-  IMPORTED_COUNT=$((IMPORTED_COUNT + 1))
-done
-EXPECTED_TOTAL=$((EXPECTED_PH_CORE_SD_COUNT + EXPECTED_EXTENSION_SD_COUNT))
-[[ "$IMPORTED_COUNT" -eq "$EXPECTED_TOTAL" ]] || { printf 'Imported %s profiles; expected %s.\n' "$IMPORTED_COUNT" "$EXPECTED_TOTAL" >&2; exit 1; }
+register_profiles() {
+  local profile_id sd imported_count=0
+  local expected_total=$((EXPECTED_PH_CORE_SD_COUNT + EXPECTED_EXTENSION_SD_COUNT))
+  printf 'Registering PH Core and referenced extension profiles...\n'
+  for profile_id in "${EXTENSION_PROFILE_IDS[@]}"; do
+    put_resource StructureDefinition "$profile_id" "$EXT_R4_DIR/package/StructureDefinition-$profile_id.json"
+    imported_count=$((imported_count + 1))
+  done
+  for sd in "$PH_CORE_DIR"/package/StructureDefinition-*.json; do
+    [[ -f "$sd" ]] || continue
+    profile_id="$(jq --exit-status --raw-output '.id | strings' "$sd")"
+    put_resource StructureDefinition "$profile_id" "$sd"
+    imported_count=$((imported_count + 1))
+  done
+  [[ "$imported_count" -eq "$expected_total" ]] || { printf 'Imported %s profiles; expected %s.\n' "$imported_count" "$expected_total" >&2; exit 1; }
 
-printf 'Activating the PH Core Practitioner identifier SearchParameter...\n'
-put_resource SearchParameter "$PH_CORE_SP_ID" "$ACTIVE_SEARCH_PARAMETER"
-if ! curl --fail --silent --show-error "$BOOTSTRAP_URL/metadata" \
-  | jq --exit-status --arg expected_url "$PH_CORE_SP_URL" \
-    '[.rest[]?.resource[]? | select(.type == "Practitioner") | .searchParam[]? | select(.name == "identifier" and .definition == $expected_url)] | length == 1' >/dev/null; then
-  printf 'CapabilityStatement does not advertise the active PH Core Practitioner identifier override.\n' >&2
-  exit 1
-fi
+  printf 'Activating the PH Core Practitioner identifier SearchParameter...\n'
+  put_resource SearchParameter "$PH_CORE_SP_ID" "$ACTIVE_SEARCH_PARAMETER"
+  if ! curl --fail --silent --show-error "$BOOTSTRAP_URL/metadata" \
+    | jq --exit-status --arg expected_url "$PH_CORE_SP_URL" \
+      '[.rest[]?.resource[]? | select(.type == "Practitioner") | .searchParam[]? | select(.name == "identifier" and .definition == $expected_url)] | length == 1' >/dev/null; then
+    printf 'CapabilityStatement does not advertise the active PH Core Practitioner identifier override.\n' >&2
+    exit 1
+  fi
+  printf 'Loaded %s PH Core/support profiles; activated the Practitioner.identifier override.\n' "$imported_count"
+}
+run_interruptibly register_profiles
 
 if [[ -n "$READY_FILE" ]]; then
   : > "$READY_FILE"
 fi
 
-printf 'Loaded %s PH Core/support profiles; activated the Practitioner.identifier override.\n' "$IMPORTED_COUNT"
-printf 'HTS contains LOINC 2.83, WHO ICD-10 %s, and the flat SNOMED GPS set (GPS supports membership/display, not hierarchy).\n' "$ICD10_VERSION"
+printf 'HTS contains LOINC %s (terms, LP parts, LA answers, LL answer lists, LG groups), WHO ICD-10 %s, and the flat SNOMED GPS set (GPS supports membership/display, not hierarchy).\n' "$LOINC_VERSION" "$ICD10_VERSION"
 printf 'HFS: %s/ui | HTS: %s/ui/hts\n' "$BOOTSTRAP_URL" "$HTS_URL"
-printf 'Press Ctrl-C to stop both servers.\n'
-wait "$HFS_PID"
+if [[ -n "$SOF_PID" ]]; then
+  printf 'sof-server: %s\n' "$SOF_URL"
+fi
+if [[ -n "$FHIRPATH_PID" ]]; then
+  printf 'fhirpath-server: %s\n' "$FHIRPATH_URL"
+fi
+printf 'Press Ctrl-C (or Ctrl-Z) to stop all servers.\n'
+
+check_server() {
+  local name="$1" pid="$2" status=0
+  if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" || status=$?
+    printf '%s exited (status %s).\n' "$name" "$status" >&2
+    exit "$status"
+  fi
+}
+
+while true; do
+  check_server HFS "$HFS_PID"
+  check_server HTS "$HTS_PID"
+  check_server sof-server "$SOF_PID"
+  check_server fhirpath-server "$FHIRPATH_PID"
+  run_interruptibly sleep 1
+done
