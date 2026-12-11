@@ -106,7 +106,6 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 LOINC_ZIP="${HFS_PH_CORE_LOINC_ZIP:-$REPO_ROOT/Loinc_2.83.zip}"
 SNOMED_GPS_ZIP="${HFS_PH_CORE_SNOMED_GPS_ZIP:-$REPO_ROOT/SnomedINTL_GPSRelease_PRODUCTION_20260101T120000Z.zip}"
 ICD10_ZIP="${HFS_PH_CORE_ICD10_ZIP:-$REPO_ROOT/icd102019en.xml.zip}"
-ICD11_CACHE_DIR="${HFS_ICD11_CACHE_DIR:-${HOME:?HOME is not set}/.cache/hfs/icd11/2026-01_en}"
 if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
   CACHE_ROOT="$XDG_CACHE_HOME"
 elif [[ "$(uname -s)" == "Darwin" ]]; then
@@ -355,33 +354,6 @@ if [[ ! -f "$LOINC_SUPPLEMENT_PACKAGE" || "$CACHED_LOINC_SUPPLEMENT_SHA256" != "
   mv "$LOINC_SUPPLEMENT_MARKER.tmp" "$LOINC_SUPPLEMENT_MARKER"
 fi
 verify_package "$LOINC_SUPPLEMENT_PACKAGE" loinc.supplement.local "$LOINC_VERSION"
-
-# ICD-11 is locally extracted from the licensed WHO container, never downloaded
-# by this runner. Keep a source hash marker and copy only when it changes.
-for spec in 'icd11-mms-local.tgz:icd11.who.mms.local' \
-            'icd11-mms-local-adapted-valuesets.tgz:icd11.who.mms.local.adapted'; do
-  source_name="${spec%%:*}"
-  package_name="${spec#*:}"
-  source_path="$ICD11_CACHE_DIR/$source_name"
-  if [[ ! -f "$source_path" ]]; then
-    printf 'Optional local ICD-11 package not found, skipping: %s\n' "$source_path"
-    continue
-  fi
-  verify_package "$source_path" "$package_name" 2026-01
-  source_hash="$(shasum -a 256 "$source_path" | awk '{print $1}')"
-  cached_path="$PACKAGE_CACHE_DIR/$source_name"
-  marker="$PACKAGE_CACHE_DIR/.$source_name.sha256"
-  cached_hash=""
-  [[ ! -f "$marker" ]] || IFS= read -r cached_hash < "$marker" || true
-  if [[ ! -f "$cached_path" || "$cached_hash" != "$source_hash" ]] || \
-     [[ "$(shasum -a 256 "$cached_path" | awk '{print $1}')" != "$source_hash" ]]; then
-    cp -f "$source_path" "$cached_path.tmp"
-    mv "$cached_path.tmp" "$cached_path"
-    printf '%s\n' "$source_hash" > "$marker.tmp"
-    mv "$marker.tmp" "$marker"
-  fi
-  cp -f "$cached_path" "$HTS_BOOTSTRAP_DIR/$source_name"
-done
 
 # Compose default HTS seeds and the requested terminology files in one stable
 # bootstrap directory. HTS hashes files, skipping unchanged inputs on restart.
