@@ -121,19 +121,93 @@ HTS_DATABASE_URL="${HTS_DATABASE_URL:-./data/hts.db}"
 # Hold a native OS lock for the whole runner lifetime. Unlike a PID file, the
 # lock is released automatically on exit. Keep it in this process so signals
 # sent to the runner PID reach the shell that owns the server children.
+#
+# A new launch replaces a running instance: it sends TERM to the old runner,
+# whose cleanup stops its servers and releases the databases, then takes the
+# lock. Set HFS_PH_CORE_REPLACE_RUNNING=false to refuse instead. --check-only
+# never stops a running instance.
+REPLACE_RUNNING="${HFS_PH_CORE_REPLACE_RUNNING:-true}"
+REPLACE_TIMEOUT_SECS="${HFS_PH_CORE_REPLACE_TIMEOUT_SECS:-60}"
+RUNNER_LOCK_FILE="$PH_CORE_CACHE_DIR/run-hfs-with-ph-core.lock"
+RUNNER_PID_FILE="$RUNNER_LOCK_FILE.pid"
 mkdir -p "$PH_CORE_CACHE_DIR"
-exec 9>>"$PH_CORE_CACHE_DIR/run-hfs-with-ph-core.lock"
+exec 9>>"$RUNNER_LOCK_FILE"
+
+try_runner_lock() {
+  if [[ "$RUNNER_LOCK_BACKEND" == lockf ]]; then
+    lockf -t "$1" 9
+  else
+    flock -w "$1" -E 75 9
+  fi
+}
+
+pid_matches_mode() {
+  local mode="$1" pid="$2" command executable
+  command="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+  [[ -n "$command" ]] || return 1
+  executable="${command%% *}"
+  case "$mode" in
+    runner) [[ "$command" == *scripts/run.sh* ]] ;;
+    hts) [[ "${executable##*/}" == hts ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Stop PIDs only if they are a run.sh runner (mode runner: a shell whose
+# arguments include scripts/run.sh) or an hts server binary (mode hts: the
+# executable itself is named hts), then wait for them to exit. Never this
+# runner or its own subshells. A stopped (Ctrl-Z) process is resumed so it
+# can handle TERM.
+stop_matching_pids() {
+  local mode="$1" label="$2" pid targets="" deadline
+  shift 2
+  for pid in "$@"; do
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
+    [[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" != "$$" ]] || continue
+    pid_matches_mode "$mode" "$pid" || continue
+    [[ " $targets " == *" $pid "* ]] && continue
+    targets="$targets $pid"
+  done
+  [[ -n "$targets" ]] || return 1
+  printf 'Stopping running %s (PID%s) to replace it...\n' "$label" "$targets" >&2
+  for pid in $targets; do
+    # Re-check right before signalling, in case the PID exited and was reused.
+    pid_matches_mode "$mode" "$pid" || continue
+    kill -CONT "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 10#$REPLACE_TIMEOUT_SECS))
+  for pid in $targets; do
+    while kill -0 "$pid" 2>/dev/null; do
+      (( SECONDS < deadline )) || {
+        printf '%s (PID %s) did not stop within %ss; stop it by hand.\n' "$label" "$pid" "$REPLACE_TIMEOUT_SECS" >&2
+        exit 1
+      }
+      sleep 1
+    done
+  done
+  return 0
+}
+
 LOCK_STATUS=0
-if [[ "$RUNNER_LOCK_BACKEND" == lockf ]]; then
-  lockf -t 0 9 || LOCK_STATUS=$?
-else
-  flock -n -E 75 9 || LOCK_STATUS=$?
+try_runner_lock 0 || LOCK_STATUS=$?
+if [[ "$LOCK_STATUS" -eq 75 && "$REPLACE_RUNNING" == true && "$CHECK_ONLY" != true ]]; then
+  OLD_RUNNER_PIDS=""
+  [[ ! -f "$RUNNER_PID_FILE" ]] || IFS= read -r OLD_RUNNER_PIDS < "$RUNNER_PID_FILE" || true
+  # Instances started before the PID file existed: find the lock holders.
+  # Close this runner's copy of the lock descriptor in the subshell first.
+  OLD_RUNNER_PIDS="$OLD_RUNNER_PIDS $(exec 9>&-; lsof -t "$RUNNER_LOCK_FILE" 2>/dev/null | tr '\n' ' ' || true)"
+  # shellcheck disable=SC2086 # word splitting intended
+  stop_matching_pids runner 'run.sh instance' $OLD_RUNNER_PIDS || true
+  LOCK_STATUS=0
+  try_runner_lock "$REPLACE_TIMEOUT_SECS" || LOCK_STATUS=$?
 fi
 if [[ "$LOCK_STATUS" -eq 75 ]]; then
   printf 'Another run.sh instance holds the runner lock; refusing to start a duplicate.\n' >&2
   exit 1
 fi
 [[ "$LOCK_STATUS" -eq 0 ]] || exit "$LOCK_STATUS"
+printf '%s\n' "$$" > "$RUNNER_PID_FILE"
 
 READY_FILE="${HFS_PH_CORE_READY_FILE:-}"
 if [[ -n "$READY_FILE" ]]; then
@@ -142,19 +216,26 @@ fi
 
 # Older runner instances predate the runner lock. Also catch a SQLite HTS
 # process that has opened the configured database but has not bound its port.
+# A leftover hts server is stopped and replaced; any other program holding the
+# database is never killed.
 if [[ "$CHECK_ONLY" != true && "$HTS_DATABASE_URL" != *://* ]]; then
   case "$HTS_DATABASE_URL" in
     /*) HTS_DATABASE_PATH="$HTS_DATABASE_URL" ;;
     *) HTS_DATABASE_PATH="$REPO_ROOT/$HTS_DATABASE_URL" ;;
   esac
-  HTS_DATABASE_PIDS=""
-  if [[ -e "$HTS_DATABASE_PATH" ]]; then
-    HTS_DATABASE_PIDS="$(lsof -t "$HTS_DATABASE_PATH" 2>/dev/null \
-      | awk '!seen[$0]++ { printf "%s%s", separator, $0; separator = ", " }' || true)"
+  hts_database_pids() {
+    [[ -e "$HTS_DATABASE_PATH" ]] || return 0
+    lsof -t "$HTS_DATABASE_PATH" 2>/dev/null | sort -u | tr '\n' ' ' || true
+  }
+  HTS_DATABASE_PIDS="$(hts_database_pids)"
+  if [[ -n "${HTS_DATABASE_PIDS// /}" && "$REPLACE_RUNNING" == true ]]; then
+    # shellcheck disable=SC2086 # word splitting intended
+    stop_matching_pids hts 'HTS server' $HTS_DATABASE_PIDS || true
+    HTS_DATABASE_PIDS="$(hts_database_pids)"
   fi
-  if [[ -n "$HTS_DATABASE_PIDS" ]]; then
+  if [[ -n "${HTS_DATABASE_PIDS// /}" ]]; then
     printf 'HTS database is already open by PID(s) %s: %s\n' \
-      "$HTS_DATABASE_PIDS" "$HTS_DATABASE_PATH" >&2
+      "${HTS_DATABASE_PIDS% }" "$HTS_DATABASE_PATH" >&2
     printf 'Refusing to start a duplicate HTS server.\n' >&2
     exit 1
   fi
